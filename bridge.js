@@ -29,17 +29,14 @@ try {
     $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
     $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
 
-    # 🔥 Select ONLY hardware-backed certificates (Smart Card / Token)
+    # Select ONLY hardware-backed certificates
     $cert = $store.Certificates | Where-Object {
 
         $_.HasPrivateKey -eq $true -and
-
-        # Must be hardware-backed key
         $_.PrivateKey -and
         $_.PrivateKey.CspKeyContainerInfo -and
         $_.PrivateKey.CspKeyContainerInfo.HardwareDevice -eq $true -and
 
-        # Must allow digital signature usage
         (
             $_.Extensions | Where-Object {
                 $_ -is [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension] -and
@@ -54,21 +51,23 @@ try {
         exit 1
     }
 
-    $dataBytes = [System.Text.Encoding]::UTF8.GetBytes($ChallengeData)
+    # Convert challenge to bytes
+    # $dataBytes = [System.Text.Encoding]::UTF8.GetBytes($ChallengeData)
+    $normalized = $ChallengeData -replace "\`r?\`n","\`r\`n"
+    $dataBytes = [System.Text.Encoding]::ASCII.GetBytes($normalized)
 
     $contentInfo = New-Object System.Security.Cryptography.Pkcs.ContentInfo -ArgumentList (,$dataBytes)
 
-    # Detached signature
+    # Detached CMS signature
     $signedCms = New-Object System.Security.Cryptography.Pkcs.SignedCms($contentInfo, $true)
 
     $cmsSigner = New-Object System.Security.Cryptography.Pkcs.CmsSigner($cert)
 
     $cmsSigner.IncludeOption = [System.Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
 
-    # SHA-256
+    # SHA256
     $cmsSigner.DigestAlgorithm = New-Object System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.1")
 
-    # FALSE = allow PIN UI
     $signedCms.ComputeSignature($cmsSigner, $false)
 
     $encodedBytes = $signedCms.Encode()
@@ -126,7 +125,7 @@ function writeTempScript(name, content) {
 
 app.post('/sign', (req, res) => {
 
-    const challenge = req.body.challenge;
+    let challenge = req.body.challenge;
 
     if (!challenge) {
         return res.status(400).json({
@@ -134,6 +133,9 @@ app.post('/sign', (req, res) => {
             error: "No challenge provided"
         });
     }
+
+    // Normalize CRLF for S/MIME
+    challenge = challenge.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
 
     const scriptPath = writeTempScript("sign.ps1", SIGN_SCRIPT);
 
