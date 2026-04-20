@@ -1,10 +1,14 @@
+require('dotenv').config();
 const express = require('express');
-const { spawn } = require('child_process');
+const { spawn, execSync } = require('child_process');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const nodemailer = require('nodemailer');
+
+console.log("Starting Bridge...");
 
 const app = express();
 app.use(cors());
@@ -12,177 +16,106 @@ app.use(bodyParser.json({ limit: "10mb" }));
 
 const PORT = 8000;
 
+/*
+======================================================
+CONFIG
+======================================================
+*/
+const OPENSSL_PATH = "C:\\Program Files\\OpenSSL-Win64\\bin\\openssl.exe";
+//const CERT_PATH = "C:\\Users\\NGPKI-1\\Desktop\\cert.pem";
+const CERT_PATH = "C:\\Users\\NGPKI-1\\Desktop\\fullchain.pem";
+const OPENSSL_CONF_PATH = "C:\\openssl-pkcs11.cnf";
 
-// ===============================
-// HARDWARE-ONLY SIGN SCRIPT
-// ===============================
+/*
+======================================================
+DYNAMIC PKCS11 KEY
+======================================================
+*/
+function getDynamicPKCS11Key() {
 
-const SIGN_SCRIPT = `
-param(
-    [string]$ChallengeData
-)
+    const cmd = `"C:\\Program Files\\OpenSC Project\\OpenSC\\tools\\pkcs11-tool.exe" \
+--module "C:\\Windows\\System32\\SignatureP11.dll" \
+--list-objects`;
 
-Add-Type -AssemblyName System.Security
+    const output = execSync(cmd, { encoding: 'utf8' });
 
-try {
+    // Extract ID from CERTIFICATE
+    const match = output.match(/Certificate Object[\s\S]*?ID:\s*([0-9a-fA-F:]+)/);
 
-    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
-    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
-
-    # Select ONLY hardware-backed certificates
-    $cert = $store.Certificates | Where-Object {
-
-        $_.HasPrivateKey -eq $true -and
-        $_.PrivateKey -and
-        $_.PrivateKey.CspKeyContainerInfo -and
-        $_.PrivateKey.CspKeyContainerInfo.HardwareDevice -eq $true -and
-
-        (
-            $_.Extensions | Where-Object {
-                $_ -is [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension] -and
-                ($_.KeyUsages -band [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature)
-            }
-        )
-
-    } | Select-Object -First 1
-
-    if (-not $cert) {
-        Write-Output "ERROR:No_Hardware_Signing_Certificate_Found"
-        exit 1
+    if (!match) {
+        throw new Error("Certificate ID not found on token");
     }
 
-    # Convert challenge to bytes
-    # $dataBytes = [System.Text.Encoding]::UTF8.GetBytes($ChallengeData)
-    $normalized = $ChallengeData -replace "\`r?\`n","\`r\`n"
-    $dataBytes = [System.Text.Encoding]::ASCII.GetBytes($normalized)
+    const id = match[1];
 
-    $contentInfo = New-Object System.Security.Cryptography.Pkcs.ContentInfo -ArgumentList (,$dataBytes)
+    console.log("Detected CERT ID:", id);
 
-    # Detached CMS signature
-    $signedCms = New-Object System.Security.Cryptography.Pkcs.SignedCms($contentInfo, $true)
+    // Convert 32:38:30 → %32%38%30
+    const encoded = id
+        .split(':')
+        .map(b => `%${b}`)
+        .join('');
 
-    $cmsSigner = New-Object System.Security.Cryptography.Pkcs.CmsSigner($cert)
+    console.log("Encoded PKCS11 ID:", encoded);
 
-    $cmsSigner.IncludeOption = [System.Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
-
-    # SHA256
-    $cmsSigner.DigestAlgorithm = New-Object System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.1")
-
-    $signedCms.ComputeSignature($cmsSigner, $false)
-
-    $encodedBytes = $signedCms.Encode()
-
-    $signatureBase64 = [Convert]::ToBase64String($encodedBytes)
-
-    Write-Output $signatureBase64
+    return `pkcs11:id=${encoded};type=private`;
 }
-catch {
-    Write-Output "ERROR:$($_.Exception.Message)"
-    exit 1
-}
-finally {
-    if ($store) { $store.Close() }
-}
-`;
-
-
-// ===============================
-// HARDWARE TOKEN DETECTION SCRIPT
-// ===============================
-
-const TOKEN_CHECK_SCRIPT = `
-try {
-
-    $t = Get-PnpDevice -PresentOnly |
-         Where-Object { $_.Class -eq "SmartCardReader" }
-
-    if ($t) {
-        Write-Output "TOKEN_PRESENT"
-    } else {
-        Write-Output "TOKEN_NOT_PRESENT"
+/*
+======================================================
+SMTP CONFIG
+======================================================
+*/
+const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: parseInt(process.env.SMTP_PORT, 10),
+    secure: false,
+    newline: 'windows',
+    auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS
     }
-}
-catch {
-    Write-Output "TOKEN_NOT_PRESENT"
-}
-`;
-
-
-// ===============================
-// Helper: write temp script
-// ===============================
-
-function writeTempScript(name, content) {
-    const tempPath = path.join(os.tmpdir(), name);
-    fs.writeFileSync(tempPath, content);
-    return tempPath;
-}
-
-
-// ===============================
-// SIGN ENDPOINT
-// ===============================
-
-app.post('/sign', (req, res) => {
-
-    let challenge = req.body.challenge;
-
-    if (!challenge) {
-        return res.status(400).json({
-            status: "failed",
-            error: "No challenge provided"
-        });
-    }
-
-    // Normalize CRLF for S/MIME
-    challenge = challenge.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
-
-    const scriptPath = writeTempScript("sign.ps1", SIGN_SCRIPT);
-
-    const ps = spawn('powershell.exe', [
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-File', scriptPath,
-        '-ChallengeData', challenge
-    ]);
-
-    let output = "";
-    let errorLog = "";
-
-    ps.stdout.on('data', d => output += d.toString());
-    ps.stderr.on('data', d => errorLog += d.toString());
-
-    ps.on('close', code => {
-
-        output = output.trim();
-
-        if (code !== 0 || output.startsWith("ERROR:")) {
-            return res.status(500).json({
-                status: "failed",
-                error: output || errorLog
-            });
-        }
-
-        res.json({
-            status: "success",
-            signature: output
-        });
-    });
 });
 
+/*
+======================================================
+HELPERS
+======================================================
+*/
+function extractHeader(mime, name) {
+    const match = mime.match(new RegExp(`^${name}:\\s*(.+)$`, 'mi'));
+    return match ? match[1].trim() : '';
+}
 
-// ===============================
-// TOKEN STATUS ENDPOINT
-// ===============================
+function extractEmails(value) {
+    if (!value) return [];
+    return [...value.matchAll(/<?([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]{2,})>?/g)]
+        .map(m => m[1]);
+}
 
+function wrapBase64(str) {
+    return str.match(/.{1,76}/g).join("\r\n");
+}
+
+/*
+======================================================
+TOKEN DETECTION
+======================================================
+*/
 app.get('/token/status', (req, res) => {
-
-    const scriptPath = writeTempScript("tokencheck.ps1", TOKEN_CHECK_SCRIPT);
 
     const ps = spawn('powershell.exe', [
         '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-File', scriptPath
+        '-Command',
+        `
+        try {
+            $t = Get-PnpDevice -PresentOnly |
+                 Where-Object { $_.Class -eq "SmartCardReader" }
+
+            if ($t) { "TOKEN_PRESENT" } else { "TOKEN_NOT_PRESENT" }
+        } catch {
+            "TOKEN_NOT_PRESENT"
+        }
+        `
     ]);
 
     let output = "";
@@ -190,33 +123,127 @@ app.get('/token/status', (req, res) => {
     ps.stdout.on('data', d => output += d.toString());
 
     ps.on('close', () => {
-
-        output = output.trim();
-
         res.json({
             status: "success",
-            tokenPresent: output === "TOKEN_PRESENT"
+            tokenPresent: output.trim() === "TOKEN_PRESENT"
         });
     });
 });
 
+/*
+======================================================
+OPENSSL SIGN FUNCTION
+======================================================
+*/
+function signWithOpenSSL(data) {
 
-// ===============================
-// BASIC STATUS ENDPOINT
-// ===============================
+    const tempDir = os.tmpdir();
+    const inputPath = path.join(tempDir, 'smime_input.txt');
+    const outputPath = path.join(tempDir, 'smime_sig.pem');
 
-app.get('/status', (req, res) => {
-    res.json({
-        status: "online",
-        service: "HSM Bridge"
+    if (fs.existsSync(outputPath)) {
+        fs.unlinkSync(outputPath);
+    }
+
+    fs.writeFileSync(inputPath, data, { encoding: 'binary' });
+
+    //  Dynamic key
+    const PKCS11_KEY = getDynamicPKCS11Key();
+
+    const cmd = `"${OPENSSL_PATH}" smime -sign \
+-engine pkcs11 \
+-keyform engine \
+-in "${inputPath}" \
+-signer "${CERT_PATH}" \
+-inkey "${PKCS11_KEY}" \
+-out "${outputPath}" \
+-outform PEM \
+-binary`;
+
+    execSync(cmd, {
+        stdio: 'inherit',
+        env: {
+            ...process.env,
+            OPENSSL_CONF: OPENSSL_CONF_PATH
+        }
     });
+
+    let signature = fs.readFileSync(outputPath, 'utf8');
+
+    return signature
+        .replace(/-----BEGIN PKCS7-----/g, '')
+        .replace(/-----END PKCS7-----/g, '')
+        .replace(/\r?\n/g, '');
+}
+
+/*
+======================================================
+FINAL SIGN + SEND
+======================================================
+*/
+app.post('/sign-send', async (req, res) => {
+
+    try {
+        let mime = req.body.mime;
+
+        mime = mime.replace(/\r?\n/g, "\r\n");
+
+        const from = extractHeader(mime, "From");
+        const to = extractHeader(mime, "To");
+        const subject = extractHeader(mime, "Subject");
+
+        const mimeEntityMatch = mime.match(/Content-Type:[\s\S]*/i);
+
+        if (!mimeEntityMatch) {
+            throw new Error("MIME entity not found");
+        }
+
+        const originalMime = mimeEntityMatch[0];
+
+        console.log("Signing FULL MIME ENTITY (attachments preserved)");
+
+        const signature = wrapBase64(signWithOpenSSL(originalMime));
+
+        const boundary = 'signed_' + Date.now();
+
+        const finalMime =
+            `From: ${from}\r\n` +
+            `To: ${to}\r\n` +
+            `Subject: ${subject}\r\n` +
+            `MIME-Version: 1.0\r\n` +
+            `Content-Type: multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; boundary="${boundary}"\r\n\r\n` +
+
+            `--${boundary}\r\n` +
+            originalMime + "\r\n" +
+
+            `--${boundary}\r\n` +
+            `Content-Type: application/pkcs7-signature; name="smime.p7s"\r\n` +
+            `Content-Transfer-Encoding: base64\r\n` +
+            `Content-Disposition: attachment; filename="smime.p7s"\r\n\r\n` +
+            signature + "\r\n" +
+
+            `--${boundary}--\r\n`;
+
+        const recipients = extractEmails(to);
+
+        await transporter.sendMail({
+            envelope: {
+                from: process.env.SMTP_USER,
+                to: recipients
+            },
+            raw: finalMime
+        });
+
+        console.log("Mail sent (DYNAMIC TOKEN SUCCESS)");
+
+        res.json({ status: "success" });
+
+    } catch (err) {
+        console.error("ERROR:", err.message);
+        res.json({ status: "failed", error: err.message });
+    }
 });
 
-
-// ===============================
-// START SERVER
-// ===============================
-
 app.listen(PORT, () => {
-    console.log(`HSM Bridge running on http://localhost:${PORT}`);
+    console.log(`Bridge running on http://localhost:${PORT}`);
 });
